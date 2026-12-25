@@ -124,6 +124,12 @@ class UnraidTargetsTests(unittest.TestCase):
         html = '<main><h1>Version 7.3.4</h1><p>Linux kernel: version: 6.18.58</p></main>'
         self.assertEqual(targets.kernel_from_notes(html,'7.3.4'),'6.18.58-Unraid')
 
+    def test_release_notes_url_without_trailing_slash_is_normalized(self):
+        self.next['changelog_pretty'] = self.next['changelog_pretty'].rstrip('/')
+        result = targets.resolve(self.fetch)
+        self.assertEqual(result['next']['release_notes'], self.next['changelog_pretty'] + '/')
+        self.assertIn(self.next['changelog_pretty'] + '/', self.requests)
+
     def test_catalog_cannot_direct_fetch_to_an_untrusted_notes_host(self):
         for url in ('http://docs.unraid.net/unraid-os/release-notes/7.3.4/',
                     'https://example.org/notes/', 'file:///etc/passwd'):
