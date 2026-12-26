@@ -55,14 +55,30 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           run-id: ${{ steps.catalog.outputs.run_id }}
 
-      - name: Initialize driver catalog when no cache is available
+      - name: Initialize driver catalog when no cache or only an older cache is available
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p out
-          if [ ! -f out/driver-catalog.json ]; then
-            cp config/vgpu-driver-catalog.json out/driver-catalog.json
-          fi
+          python3 - <<'PY'
+          from datetime import datetime
+          import json
+          from pathlib import Path
+          import shutil
+
+          seed = Path("config/vgpu-driver-catalog.json")
+          cache = Path("out/driver-catalog.json")
+          use_seed = not cache.is_file()
+          if not use_seed:
+              try:
+                  seed_at = datetime.fromisoformat(json.loads(seed.read_text())["checked_at"])
+                  cache_at = datetime.fromisoformat(json.loads(cache.read_text())["checked_at"])
+                  use_seed = seed_at > cache_at
+              except (OSError, ValueError, KeyError, TypeError):
+                  use_seed = True
+          if use_seed:
+              shutil.copyfile(seed, cache)
+          PY
 
       - name: Check for updates
         id: check
@@ -78,6 +94,7 @@ jobs:
           echo "build_count=$(echo "$result" | jq -r '.builds | length')" >> "$GITHUB_OUTPUT"
           echo "kernel_releases=$(echo "$result" | jq -c '.kernel_releases')" >> "$GITHUB_OUTPUT"
           echo "catalog_latest_confirmed=$(echo "$result" | jq -r '.driver_catalog.latest_confirmed')" >> "$GITHUB_OUTPUT"
+          echo "catalog_status_code=$(echo "$result" | jq -r '.driver_catalog.status_code // ""')" >> "$GITHUB_OUTPUT"
           echo "$result" | jq -c '.builds' > /tmp/builds.json
 
       - name: Save successfully verified NVIDIA driver catalog
@@ -125,11 +142,12 @@ jobs:
         env:
           TARGET_KERNELS: ${{ steps.check.outputs.kernel_releases }}
           CATALOG_LATEST_CONFIRMED: ${{ steps.check.outputs.catalog_latest_confirmed }}
+          CATALOG_STATUS_CODE: ${{ steps.check.outputs.catalog_status_code }}
         run: |
           if [ "$CATALOG_LATEST_CONFIRMED" = 'true' ]; then
             echo "Both NVIDIA series already have complete matching packages."
           else
             echo "Cached NVIDIA versions have complete matching kernel packages."
-            echo "The NVIDIA mirror returned HTTP 403; newer driver versions could not be checked."
+            echo "The NVIDIA mirror returned HTTP ${CATALOG_STATUS_CODE:-403}; newer driver versions could not be checked."
           fi
           echo "Current kernels: $TARGET_KERNELS"

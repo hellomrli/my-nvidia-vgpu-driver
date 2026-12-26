@@ -25,6 +25,7 @@ KERNEL = r"[0-9]+\.[0-9]+\.[0-9]+-Unraid"
 ALIST_API = "https://alist.homelabproject.cc/api/fs/list"
 VGPU_PATH = "/foxipan/vGPU"
 CATALOG_MAX_AGE = timedelta(days=30)
+FALLBACK_STATUSES = {403, 502, 503, 504, 520, 521, 522, 523, 524, 530}
 
 
 def require(value, pattern, label):
@@ -148,18 +149,20 @@ def resolve_driver_catalog(majors, cache_file=None, now=None):
     try:
         lines = resolve_lines(majors, api=source["api"], path=source["path"])
     except HTTPError as error:
-        # Only the observed public mirror 403 can use previously verified
-        # versions. Invalid catalogs, TLS errors and GitHub errors still fail.
-        if error.code != 403 or cache_file is None:
+        # Only observed public mirror blocks/outages (403, gateway/Cloudflare
+        # origin errors) can use previously verified versions. Invalid catalogs,
+        # auth/not-found/500 errors, TLS errors and GitHub errors still fail.
+        if error.code not in FALLBACK_STATUSES or cache_file is None:
             raise
         try:
             lines, checked_at = read_driver_catalog(cache_file, source, majors, now)
         except (OSError, ValueError, KeyError, TypeError) as cache_error:
-            raise ValueError("NVIDIA mirror returned HTTP 403 and no valid driver catalog "
+            raise ValueError(f"NVIDIA mirror returned HTTP {error.code} and no valid driver catalog "
                              f"within 30 days is available: {cache_error}") from error
-        print("::warning::NVIDIA mirror returned HTTP 403. Using driver versions verified at "
+        print(f"::warning::NVIDIA mirror returned HTTP {error.code}. Using driver versions verified at "
               f"{checked_at}; newer NVIDIA driver versions could not be checked.", file=sys.stderr)
-        return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False}
+        return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False,
+                       "status_code": error.code}
     checked_at = now.isoformat(timespec="seconds")
     if cache_file is not None:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -354,7 +357,8 @@ def summary(resolved, result=None):
         if result:
             catalog = result.get("driver_catalog")
             if catalog and not catalog["latest_confirmed"]:
-                file.write("\n> **NVIDIA driver update check incomplete:** the mirror returned HTTP 403. "
+                code = catalog.get("status_code", 403)
+                file.write(f"\n> **NVIDIA driver update check incomplete:** the mirror returned HTTP {code}. "
                            f"Kernel packages were checked using driver versions verified at {catalog['checked_at']}. "
                            "Newer NVIDIA driver versions could not be checked.\n\n")
             for item in result.get("decisions", []):
