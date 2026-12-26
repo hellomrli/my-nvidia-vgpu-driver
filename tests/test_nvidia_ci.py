@@ -201,15 +201,32 @@ class DriverCatalogTests(unittest.TestCase):
         lines, status = self.resolve(self.forbidden())
         self.assertEqual(lines, LINES)
         self.assertEqual(status, {"source": "cache", "checked_at": self.checked_at,
-                                  "latest_confirmed": False})
+                                  "latest_confirmed": False, "status_code": 403})
         self.assertEqual(self.cache.read_bytes(), previous)
         self.assertEqual(self.stdout.getvalue(), "")
         self.assertIn("::warning::", self.stderr.getvalue())
         self.assertIn("newer NVIDIA driver versions could not be checked", self.stderr.getvalue())
 
+    def test_mirror_530_and_gateway_errors_use_verified_cache(self):
+        for code in (502, 503, 504, 520, 530):
+            error = HTTPError(ci.ALIST_API, code, "Origin Unreachable", {}, None)
+            self.addCleanup(error.close)
+            with self.subTest(code=code):
+                lines, status = self.resolve(error)
+                self.assertEqual(lines, LINES)
+                self.assertEqual(status, {"source": "cache", "checked_at": self.checked_at,
+                                          "latest_confirmed": False, "status_code": code})
+                self.assertIn(f"HTTP {code}", self.stderr.getvalue())
+
     def test_requested_subset_can_use_a_complete_cached_catalog(self):
         lines, _ = self.resolve(self.forbidden(), majors=("19",))
         self.assertEqual(lines, [LINES[1]])
+
+    def test_build_script_pins_580_196_09_grid_version_and_checksums(self):
+        script = (ROOT / "scripts/build-nvidia-driver.sh").read_text()
+        self.assertIn('580.196.09) GRID_VERSION="580.196.07" ;;', script)
+        self.assertIn('f4dfeba077f48210a61a2eeec76912a3781419d92d542bbb71d81c15227865ad', script)
+        self.assertIn('2d9d50815817973cb2da359f40ff2e9e54f0c21851e6698f9c37e83c1df53d20', script)
 
     def test_cache_expiry_future_and_missing_timezone_are_rejected(self):
         dates = [(self.now - timedelta(days=30, seconds=1)).isoformat(),
