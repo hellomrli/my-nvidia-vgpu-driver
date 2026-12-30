@@ -24,9 +24,15 @@ VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-(beta|rc)\.?([0-9]+))?")
 STATUSES = {"supported", "security-updates", "superseded", "eol"}
 DOCS_NOTES_URL = re.compile(
     r"https://docs\.unraid\.net/unraid-os/release-notes/[0-9A-Za-z.-]+/?")
-CHANGELOG_URL = re.compile(
+CHANGELOG_RELEASE_URL = re.compile(
     r"https://releases\.unraid\.net/dl/changelog/(?:stable|next)/[0-9A-Za-z.-]+/"
     r"[0-9a-f]{64}/[0-9A-Za-z._-]+\.(?:txt|md)")
+CHANGELOG_DOCS_URL = re.compile(
+    r"https://releases\.unraid\.net/dl/changelog/github/unraid/docs/main/"
+    r"docs/unraid-os/release-notes/[0-9A-Za-z._-]+\.md")
+# Full ich777 kernel source archives are ~280 MiB; reject small/corrupt uploads
+# (e.g. ~1 MiB partial archives missing Module.symvers).
+MIN_ICH777_ARCHIVE_BYTES = 50 * 1024 * 1024
 
 
 def version_key(version):
@@ -106,7 +112,7 @@ def kernel_from_notes(html, version):
     text = "".join(page.text)
     kernels = set(re.findall(
         r"(?i)Linux kernel\s*:\s*(?:(?:update to|version)\s*:?\s*)?"
-        r"([0-9]+\.[0-9]+\.[0-9]+)(?:-Unraid)?\b", text))
+        r"([0-9]+\.[0-9]+\.[0-9]+)(?:-Unraid)?\b(?!\.[0-9])", text))
     if len(kernels) != 1:
         raise ValueError(f"Missing/ambiguous Linux kernel in {version} release notes")
     return kernels.pop() + "-Unraid"
@@ -114,36 +120,104 @@ def kernel_from_notes(html, version):
 
 def kernel_from_changelog(text, version):
     lines = [line.strip() for line in text.splitlines()]
+    if lines:
+        lines[0] = lines[0].lstrip("\ufeff")
     titles = [line for line in lines if line.startswith("# ")]
     if len(titles) != 1 or not re.match(
             r"^#\s+Version\s+" + re.escape(version) + r"(?:\s|$)", titles[0]):
         raise ValueError(f"Release notes do not describe catalog version {version}")
     kernels = set()
-    in_kernel = False
+    section_level = 0
     for line in lines:
-        if line.startswith("## "):
-            in_kernel = bool(re.fullmatch(r"##\s+Linux kernel", line))
+        heading = re.match(r"^(#{2,6})\s+(.*)$", line)
+        if heading:
+            level = len(heading.group(1))
+            title = heading.group(2).strip().lower()
+            if title == "linux kernel":
+                section_level = level
+            elif section_level and level <= section_level:
+                section_level = 0
             continue
-        if in_kernel:
-            match = re.search(r"\bversion\s+([0-9]+\.[0-9]+\.[0-9]+)(?:-Unraid)?\b",
-                              line, re.I)
-            if match:
+        if section_level:
+            for match in re.finditer(
+                    r"(?i)(?:Linux kernel\s*:\s*(?:(?:update to|version)\s*:?\s*)?|\bversion\s*:?\s*)"
+                    r"`?([0-9]+\.[0-9]+\.[0-9]+)(?:-Unraid)?\b(?!\.[0-9])", line):
                 kernels.add(match.group(1))
     if len(kernels) != 1:
         raise ValueError(f"Missing/ambiguous Linux kernel in {version} release notes")
     return kernels.pop() + "-Unraid"
 
 
-def release_notes_source(release):
-    url = release.get("changelog_pretty")
-    if isinstance(url, str) and url:
-        if not DOCS_NOTES_URL.fullmatch(url):
+def is_official_changelog_url(url):
+    return (isinstance(url, str) and ".." not in url
+            and bool(CHANGELOG_RELEASE_URL.fullmatch(url) or CHANGELOG_DOCS_URL.fullmatch(url)))
+
+
+def release_notes_sources(release):
+    sources = []
+    pretty = release.get("changelog_pretty")
+    if pretty not in ("", None):
+        if not isinstance(pretty, str) or ".." in pretty or not DOCS_NOTES_URL.fullmatch(pretty):
             raise ValueError("Release catalog lacks an official release-notes URL")
-        return url.rstrip("/") + "/", "html"
-    url = release.get("changelog")
-    if isinstance(url, str) and CHANGELOG_URL.fullmatch(url):
-        return url, "text"
-    raise ValueError("Release catalog lacks an official release-notes URL")
+        sources.append((pretty.rstrip("/") + "/", "html"))
+    changelog = release.get("changelog")
+    if changelog not in ("", None):
+        if is_official_changelog_url(changelog):
+            sources.append((changelog, "text"))
+        elif not sources:
+            raise ValueError("Release catalog lacks an official release-notes URL")
+    if not sources:
+        raise ValueError("Release catalog lacks an official release-notes URL")
+    return sources
+
+
+def resolve_channel(release, fetch_text):
+    sources = release_notes_sources(release)
+    last_error = None
+    for index, (url, kind) in enumerate(sources):
+        parser = kernel_from_notes if kind == "html" else kernel_from_changelog
+        try:
+            kernel = parser(fetch_text(url), release["version"])
+            return {"version": release["version"], "release_notes": url,
+                    "kernel_release": kernel}
+        except (OSError, ValueError) as error:
+            if "TLS certificate verification failed" in str(error) or index + 1 == len(sources):
+                raise
+            last_error = error
+            print(f"::warning::Failed to read Unraid {release['version']} metadata from {url} "
+                  f"({error}); falling back to official changelog.", file=sys.stderr)
+    raise last_error
+
+
+def resolve_ich777(archive):
+    if not isinstance(archive, dict):
+        raise ValueError("Invalid ich777 latest kernel release")
+    kernel = archive.get("tag_name")
+    if not isinstance(kernel, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-Unraid", kernel):
+        raise ValueError("Invalid ich777 latest kernel release")
+    draft = archive.get("draft")
+    assets = archive.get("assets")
+    if type(draft) is not bool or not isinstance(assets, list):
+        raise ValueError("Invalid ich777 latest kernel release")
+    if draft:
+        return None, f"ich777 latest release {kernel} is still a draft; skipping preparation target"
+    asset_name = f"linux-{kernel}.tar.xz"
+    matched = [asset for asset in assets
+               if isinstance(asset, dict) and asset.get("name") == asset_name]
+    if not matched:
+        return None, f"ich777 latest release {kernel} has no {asset_name} asset yet; skipping preparation target"
+    uploaded = [asset for asset in matched
+                if asset.get("state") == "uploaded" and type(asset.get("size")) is int]
+    if not uploaded:
+        return None, f"ich777 latest release {kernel} asset {asset_name} is not fully uploaded; skipping preparation target"
+    size = max(asset["size"] for asset in uploaded)
+    if size < MIN_ICH777_ARCHIVE_BYTES:
+        size_mb = size / (1024 * 1024)
+        min_mb = MIN_ICH777_ARCHIVE_BYTES // (1024 * 1024)
+        return None, (f"ich777 latest release {kernel} archive {asset_name} is only {size_mb:.1f} MiB "
+                      f"(< {min_mb} MiB minimum); skipping likely incomplete upstream archive")
+    return {"kernel_release": kernel,
+            "release_url": f"https://github.com/ich777/unraid_kernel/releases/tag/{kernel}"}, None
 
 
 def fetch(url):
@@ -163,22 +237,17 @@ def resolve(fetch_text=fetch):
         if release is None:
             result[channel] = None
             continue
-        url, kind = release_notes_source(release)
-        parser = kernel_from_notes if kind == "html" else kernel_from_changelog
-        result[channel] = {"version": release["version"], "release_notes": url,
-                           "kernel_release": parser(fetch_text(url), release["version"])}
-    archive = json.loads(fetch_text(ICH777_URL))
-    kernel = archive.get("tag_name") if isinstance(archive, dict) else None
-    if not isinstance(kernel, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-Unraid", kernel):
-        raise ValueError("Invalid ich777 latest kernel release")
-    if archive.get("draft") is not False or not isinstance(archive.get("assets"), list) or not any(
-            isinstance(asset, dict) and
-            asset.get("name") == f"linux-{kernel}.tar.xz" and asset.get("state") == "uploaded"
-            and type(asset.get("size")) is int and asset["size"] > 0 for asset in archive["assets"]):
-        raise ValueError("ich777 latest release has no complete kernel source archive")
-    result["ich777"] = {"kernel_release": kernel,
-                         "release_url": f"https://github.com/ich777/unraid_kernel/releases/tag/{kernel}"}
-    result["kernel_releases"] = sorted({r["kernel_release"] for r in result.values() if r})
+        result[channel] = resolve_channel(release, fetch_text)
+    ich777, ich777_warning = resolve_ich777(json.loads(fetch_text(ICH777_URL)))
+    result["ich777"] = ich777
+    if ich777_warning:
+        result["ich777_warning"] = ich777_warning
+        print(f"::warning::{ich777_warning}", file=sys.stderr)
+    result["kernel_releases"] = sorted({
+        result[channel]["kernel_release"]
+        for channel in ("stable", "next", "ich777")
+        if result[channel]
+    })
     return result
 
 
@@ -196,7 +265,11 @@ def main():
                 output.write(f"- {channel}: " + (f"[{release['version']}]({release['release_notes']})"
                              f" / `{release['kernel_release']}`" if release else "no current public prerelease") + "\n")
             archive = result["ich777"]
-            output.write(f"- ich777 preparation: [{archive['kernel_release']}]({archive['release_url']})\n")
+            if archive:
+                output.write(f"- ich777 preparation: [{archive['kernel_release']}]({archive['release_url']})\n")
+            else:
+                reason = result.get("ich777_warning") or "unavailable"
+                output.write(f"- ich777 preparation: skipped ({reason})\n")
 
 
 if __name__ == "__main__":

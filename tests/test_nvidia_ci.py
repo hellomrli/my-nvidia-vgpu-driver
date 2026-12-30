@@ -240,6 +240,55 @@ class DriverCatalogTests(unittest.TestCase):
         self.assertIn('580.196.09) GRID_VERSION="580.196.07" ;;', script)
         self.assertIn('f4dfeba077f48210a61a2eeec76912a3781419d92d542bbb71d81c15227865ad', script)
         self.assertIn('2d9d50815817973cb2da359f40ff2e9e54f0c21851e6698f9c37e83c1df53d20', script)
+        self.assertLess(script.index('${RUN_MIRROR_BASE}/grid-${GRID_VERSION}.run'),
+                        script.index('${ALIST_BASE}/Guest_Drivers/NVIDIA-Linux-x86_64-${GRID_VERSION}-grid.run'))
+        self.assertLess(script.index('${RUN_MIRROR_BASE}/vgpu-kvm-${VERSION}.run'),
+                        script.index('${ALIST_BASE}/Host_Drivers/NVIDIA-Linux-x86_64-${VERSION}-vgpu-kvm.run'))
+
+    def test_expired_cache_falls_back_to_repository_seed_when_mirror_is_unreachable(self):
+        seed = self.cache.with_name("seed.json")
+        old_date = (self.now - timedelta(days=90)).isoformat(timespec="seconds")
+        old_catalog = {**self.catalog, "checked_at": old_date}
+        self.write_catalog(old_catalog)
+        seed.write_text(json.dumps(old_catalog))
+        error = OSError("GET https://alist.homelabproject.cc/api/fs/list: URLError; metadata check failed after 3 attempt(s)")
+        with patch.object(ci, "resolve_lines", side_effect=error):
+            lines, status = ci.resolve_driver_catalog(["16", "19"], self.cache, self.now, seed_file=seed)
+        self.assertEqual(lines, LINES)
+        self.assertEqual(status, {"source": "seed", "checked_at": old_date,
+                                  "latest_confirmed": False, "stale": True, "status_code": None})
+        self.assertIn("older than 30 days", self.stderr.getvalue())
+
+    def test_seed_fallback_still_rejects_future_or_corrupt_catalog(self):
+        seed = self.cache.with_name("seed.json")
+        bad_catalogs = [
+            {**self.catalog, "checked_at": (self.now + timedelta(minutes=10)).isoformat()},
+            {**self.catalog, "lines": [LINES[0]]},
+            {**self.catalog, "lines": [LINES[0], {**LINES[1], "alist_pkg_dir": "../evil"}]},
+        ]
+        self.cache.unlink()
+        for bad in bad_catalogs:
+            seed.write_text(json.dumps(bad))
+            with self.subTest(bad=bad), patch.object(ci, "resolve_lines", side_effect=OSError("offline")):
+                with self.assertRaisesRegex(ValueError, "no valid driver catalog"):
+                    ci.resolve_driver_catalog(["16", "19"], self.cache, self.now, seed_file=seed)
+
+    def test_mirror_disabled_uses_catalog_without_calling_mirror(self):
+        seed = self.cache.with_name("seed.json")
+        seed.write_text(json.dumps(self.catalog))
+        with patch.object(ci, "resolve_lines", side_effect=AssertionError("mirror must not be called")):
+            lines, status = ci.resolve_driver_catalog(
+                ["16", "19"], None, self.now, seed_file=seed, mirror_disabled=True)
+        self.assertEqual(lines, LINES)
+        self.assertEqual(status["source"], "seed")
+        self.assertTrue(status["mirror_disabled"])
+        self.assertFalse(status["latest_confirmed"])
+
+    def test_empty_alist_env_vars_fall_back_to_defaults(self):
+        with patch.dict(os.environ, {"ALIST_API": "", "VGPU_PATH": ""}), \
+                patch.object(ci, "resolve_lines", return_value=LINES) as call:
+            ci.resolve_driver_catalog(["16", "19"], self.cache, self.now)
+        call.assert_called_once_with(["16", "19"], api=ci.ALIST_API, path=ci.VGPU_PATH)
 
     def test_cache_expiry_future_and_missing_timezone_are_rejected(self):
         dates = [(self.now - timedelta(days=30, seconds=1)).isoformat(),
@@ -377,6 +426,11 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(plan["kernel_release"], K60)
             self.assertEqual(plan["package_build"], 1)
             self.assertTrue(plan["build"])
+
+    def test_latest_fails_cleanly_when_ich777_target_was_skipped(self):
+        incomplete = {**resolved((K58,)), "ich777": None, "ich777_warning": "archive too small"}
+        with self.assertRaisesRegex(ValueError, "Latest ich777 kernel release is unavailable"):
+            ci.plan_build(incomplete, LINES[0], "latest", FakeGitHub())
 
     def test_manual_current_stable_kernel_is_allowed(self):
         plan = ci.plan_build(resolved(), LINES[1], K58, FakeGitHub())
@@ -740,6 +794,8 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("DELETE", workflow)
         self.assertIn('package_build:"auto"', check)
         self.assertIn("jq -c '.kernel_releases'", check)
+        self.assertIn("VGPU_CATALOG_SEED: config/vgpu-driver-catalog.json", check)
+        self.assertIn("VGPU_MIRROR_DISABLED: ${{ vars.VGPU_MIRROR_DISABLED }}", check)
         self.assertNotIn("6.18.44-Unraid", workflow)
 
 

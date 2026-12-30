@@ -86,6 +86,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VGPU_CATALOG_CACHE: out/driver-catalog.json
+          VGPU_CATALOG_SEED: config/vgpu-driver-catalog.json
+          ALIST_API: ${{ vars.ALIST_API }}
+          VGPU_PATH: ${{ vars.VGPU_PATH }}
+          VGPU_MIRROR_DISABLED: ${{ vars.VGPU_MIRROR_DISABLED }}
         run: |
           set -euo pipefail
           result="$(./scripts/check-updates.sh)"
@@ -94,6 +98,7 @@ jobs:
           echo "build_count=$(echo "$result" | jq -r '.builds | length')" >> "$GITHUB_OUTPUT"
           echo "kernel_releases=$(echo "$result" | jq -c '.kernel_releases')" >> "$GITHUB_OUTPUT"
           echo "catalog_latest_confirmed=$(echo "$result" | jq -r '.driver_catalog.latest_confirmed')" >> "$GITHUB_OUTPUT"
+          echo "catalog_source=$(echo "$result" | jq -r '.driver_catalog.source // ""')" >> "$GITHUB_OUTPUT"
           echo "catalog_status_code=$(echo "$result" | jq -r '.driver_catalog.status_code // ""')" >> "$GITHUB_OUTPUT"
           echo "$result" | jq -c '.builds' > /tmp/builds.json
 
@@ -142,16 +147,21 @@ jobs:
         env:
           TARGET_KERNELS: ${{ steps.check.outputs.kernel_releases }}
           CATALOG_LATEST_CONFIRMED: ${{ steps.check.outputs.catalog_latest_confirmed }}
+          CATALOG_SOURCE: ${{ steps.check.outputs.catalog_source }}
           CATALOG_STATUS_CODE: ${{ steps.check.outputs.catalog_status_code }}
         run: |
           if [ "$CATALOG_LATEST_CONFIRMED" = 'true' ]; then
             echo "Both NVIDIA series already have complete matching packages."
           else
-            echo "Cached NVIDIA versions have complete matching kernel packages."
+            if [ "$CATALOG_SOURCE" = 'seed' ]; then
+              echo "Repository driver catalog versions have complete matching kernel packages."
+            else
+              echo "Cached NVIDIA versions have complete matching kernel packages."
+            fi
             if [ -n "$CATALOG_STATUS_CODE" ]; then
               echo "The NVIDIA mirror returned HTTP ${CATALOG_STATUS_CODE}; newer driver versions could not be checked."
             else
-              echo "The NVIDIA mirror could not be reached; newer driver versions could not be checked."
+              echo "The NVIDIA mirror could not be reached or is disabled; newer driver versions could not be checked."
             fi
           fi
           echo "Current kernels: $TARGET_KERNELS"
