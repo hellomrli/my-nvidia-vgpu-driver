@@ -148,6 +148,10 @@ jobs:
             echo "Both NVIDIA series already have complete matching packages."
           else
             echo "Cached NVIDIA versions have complete matching kernel packages."
-            echo "The NVIDIA mirror returned HTTP ${CATALOG_STATUS_CODE:-403}; newer driver versions could not be checked."
+            if [ -n "$CATALOG_STATUS_CODE" ]; then
+              echo "The NVIDIA mirror returned HTTP ${CATALOG_STATUS_CODE}; newer driver versions could not be checked."
+            else
+              echo "The NVIDIA mirror could not be reached; newer driver versions could not be checked."
+            fi
           fi
           echo "Current kernels: $TARGET_KERNELS"

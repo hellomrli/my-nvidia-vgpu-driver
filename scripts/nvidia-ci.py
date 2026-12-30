@@ -163,6 +163,20 @@ def resolve_driver_catalog(majors, cache_file=None, now=None):
               f"{checked_at}; newer NVIDIA driver versions could not be checked.", file=sys.stderr)
         return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False,
                        "status_code": error.code}
+    except OSError as error:
+        # An unreachable mirror (DNS, connection or timeout) is an outage too,
+        # but TLS verification failures must stay visible and fail closed.
+        if "TLS certificate verification failed" in str(error) or cache_file is None:
+            raise
+        try:
+            lines, checked_at = read_driver_catalog(cache_file, source, majors, now)
+        except (OSError, ValueError, KeyError, TypeError) as cache_error:
+            raise ValueError(f"NVIDIA mirror unreachable and no valid driver catalog "
+                             f"within 30 days is available: {cache_error}") from error
+        print(f"::warning::NVIDIA mirror unreachable. Using driver versions verified at "
+              f"{checked_at}; newer NVIDIA driver versions could not be checked.", file=sys.stderr)
+        return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False,
+                       "status_code": None}
     checked_at = now.isoformat(timespec="seconds")
     if cache_file is not None:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -357,8 +371,9 @@ def summary(resolved, result=None):
         if result:
             catalog = result.get("driver_catalog")
             if catalog and not catalog["latest_confirmed"]:
-                code = catalog.get("status_code", 403)
-                file.write(f"\n> **NVIDIA driver update check incomplete:** the mirror returned HTTP {code}. "
+                code = catalog.get("status_code")
+                problem = f"returned HTTP {code}" if code else "could not be reached"
+                file.write(f"\n> **NVIDIA driver update check incomplete:** the mirror {problem}. "
                            f"Kernel packages were checked using driver versions verified at {catalog['checked_at']}. "
                            "Newer NVIDIA driver versions could not be checked.\n\n")
             for item in result.get("decisions", []):

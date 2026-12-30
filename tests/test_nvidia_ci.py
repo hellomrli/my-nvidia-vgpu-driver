@@ -218,6 +218,19 @@ class DriverCatalogTests(unittest.TestCase):
                                           "latest_confirmed": False, "status_code": code})
                 self.assertIn(f"HTTP {code}", self.stderr.getvalue())
 
+    def test_mirror_network_failure_uses_verified_cache(self):
+        error = OSError("GET https://mirror.test/list: URLError; metadata check failed after 3 attempt(s)")
+        lines, status = self.resolve(error)
+        self.assertEqual(lines, LINES)
+        self.assertEqual(status, {"source": "cache", "checked_at": self.checked_at,
+                                  "latest_confirmed": False, "status_code": None})
+        self.assertEqual(self.cache.read_text(), json.dumps(self.catalog))
+        self.assertIn("::warning::NVIDIA mirror unreachable", self.stderr.getvalue())
+
+    def test_mirror_network_failure_without_cache_fails(self):
+        with self.assertRaises(OSError):
+            self.resolve(OSError("GET https://mirror.test/list: URLError"), cache=False)
+
     def test_requested_subset_can_use_a_complete_cached_catalog(self):
         lines, _ = self.resolve(self.forbidden(), majors=("19",))
         self.assertEqual(lines, [LINES[1]])
