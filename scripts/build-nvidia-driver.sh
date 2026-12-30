@@ -63,6 +63,8 @@ case "${KERNEL_RELEASE}" in
   *)              DEFAULT_KERNEL_SHA256="" ;;
 esac
 KERNEL_ARCHIVE_SHA256="${KERNEL_ARCHIVE_SHA256:-${DEFAULT_KERNEL_SHA256}}"
+# Full ich777 kernel archives are ~280 MiB; guard against tiny partial uploads.
+KERNEL_MIN_BYTES="${KERNEL_MIN_BYTES:-52428800}"
 # Pinned SHA256 of the official .run files (supply-chain check). The hash is
 # per driver version; unknown versions fall back to no check (logged).
 case "${VERSION}" in
@@ -102,15 +104,21 @@ RUN_MIRROR_BASE="${RUN_MIRROR_BASE:-https://github.com/${RUN_MIRROR_REPO}/releas
 # Reject anything that is obviously not an installer (see run_file_problem).
 RUN_MIN_BYTES="${RUN_MIN_BYTES:-10485760}"
 # Candidate URLs per file, tried in order until one yields a valid file.
-# GRID_RUN_URL / VGPU_RUN_URL (explicit override) still wins when set.
+# GRID_RUN_URL / VGPU_RUN_URL (explicit override) wins when set, followed by
+# the reliable GitHub release mirror (sources), then the third-party alist
+# mirror as a fallback when a new version has not been mirrored yet.
 GRID_RUN_URLS=()
 if [ -n "${GRID_RUN_URL:-}" ]; then GRID_RUN_URLS+=("$GRID_RUN_URL"); fi
-GRID_RUN_URLS+=("${ALIST_BASE}/Guest_Drivers/NVIDIA-Linux-x86_64-${GRID_VERSION}-grid.run")
 GRID_RUN_URLS+=("${RUN_MIRROR_BASE}/grid-${GRID_VERSION}.run")
+if [ -n "${ALIST_BASE:-}" ]; then
+  GRID_RUN_URLS+=("${ALIST_BASE}/Guest_Drivers/NVIDIA-Linux-x86_64-${GRID_VERSION}-grid.run")
+fi
 VGPU_RUN_URLS=()
 if [ -n "${VGPU_RUN_URL:-}" ]; then VGPU_RUN_URLS+=("$VGPU_RUN_URL"); fi
-VGPU_RUN_URLS+=("${ALIST_BASE}/Host_Drivers/NVIDIA-Linux-x86_64-${VERSION}-vgpu-kvm.run")
 VGPU_RUN_URLS+=("${RUN_MIRROR_BASE}/vgpu-kvm-${VERSION}.run")
+if [ -n "${ALIST_BASE:-}" ]; then
+  VGPU_RUN_URLS+=("${ALIST_BASE}/Host_Drivers/NVIDIA-Linux-x86_64-${VERSION}-vgpu-kvm.run")
+fi
 CC="${CC:-gcc}"
 HOSTCC="${HOSTCC:-$CC}"
 CXX="${CXX:-g++}"
@@ -302,21 +310,33 @@ need_cmd tar
 KERNEL_ARCHIVE="$DL_DIR/linux-${KERNEL_RELEASE}.tar.xz"
 if [ ! -s "$KERNEL_ARCHIVE" ]; then
   log "Downloading ich777 kernel tree ${KERNEL_RELEASE}"
-  curl -L --fail --retry 3 --retry-delay 2 -o "$KERNEL_ARCHIVE.tmp" "$KERNEL_ARCHIVE_URL"
+  curl -L --fail --retry 3 --retry-delay 5 --connect-timeout 20 -o "$KERNEL_ARCHIVE.tmp" "$KERNEL_ARCHIVE_URL"
   mv "$KERNEL_ARCHIVE.tmp" "$KERNEL_ARCHIVE"
 fi
+kernel_archive_bytes="$(wc -c < "$KERNEL_ARCHIVE")"
 if [ -n "$KERNEL_ARCHIVE_SHA256" ]; then
   kernel_sha="$(sha256_of "$KERNEL_ARCHIVE")"
-  [ "$kernel_sha" = "$KERNEL_ARCHIVE_SHA256" ] \
-    || die "Kernel archive checksum mismatch for ${KERNEL_ARCHIVE}: got ${kernel_sha:0:16}..., expected ${KERNEL_ARCHIVE_SHA256:0:16}... (delete the file to re-download)"
+  if [ "$kernel_sha" != "$KERNEL_ARCHIVE_SHA256" ]; then
+    rm -f "$KERNEL_ARCHIVE"
+    die "Kernel archive checksum mismatch for ${KERNEL_ARCHIVE}: got ${kernel_sha:0:16}..., expected ${KERNEL_ARCHIVE_SHA256:0:16}..."
+  fi
+elif [ "$kernel_archive_bytes" -lt "$KERNEL_MIN_BYTES" ]; then
+  rm -f "$KERNEL_ARCHIVE"
+  die "Kernel archive linux-${KERNEL_RELEASE}.tar.xz is only ${kernel_archive_bytes} bytes (< ${KERNEL_MIN_BYTES}); upstream archive is incomplete"
 fi
 if [ ! -s "$KERNEL_DIR/.config" ] || [ ! -s "$KERNEL_DIR/Module.symvers" ]; then
   log "Extracting kernel tree"
   mkdir -p "$KERNEL_DIR"
   tar -xf "$KERNEL_ARCHIVE" -C "$KERNEL_DIR"
 fi
-[ -s "$KERNEL_DIR/.config" ] || die "Kernel tree missing .config"
-[ -s "$KERNEL_DIR/Module.symvers" ] || die "Kernel tree missing Module.symvers"
+if [ ! -s "$KERNEL_DIR/.config" ]; then
+  rm -f "$KERNEL_ARCHIVE"
+  die "Kernel tree missing .config (archive size was ${kernel_archive_bytes} bytes)"
+fi
+if [ ! -s "$KERNEL_DIR/Module.symvers" ]; then
+  rm -f "$KERNEL_ARCHIVE"
+  die "Kernel tree missing Module.symvers (archive size was ${kernel_archive_bytes} bytes)"
+fi
 
 # ---------- 3. build the 6 modules ----------
 log "Building NVIDIA modules against ${KERNEL_RELEASE} (CC=$CC, JOBS=$JOBS)"

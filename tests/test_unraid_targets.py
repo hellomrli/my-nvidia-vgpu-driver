@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import importlib.util
 import io
@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('targets', ROOT/'scripts/resolve-unraid.py')
 targets = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(targets)
+GOOD_ARCHIVE_SIZE = 280 * 1024 * 1024
 
 
 def release(version, status='supported', public=True):
@@ -25,9 +26,9 @@ def notes(version, kernel):
     return f'<main><article><h1>Version {version} 2026-10-22</h1><h3>Linux kernel</h3><ul><li>Linux kernel: update to <code>{kernel}</code>.</li></ul></article></main>'
 
 
-def archive(kernel='6.18.60-Unraid'):
+def archive(kernel='6.18.60-Unraid', size=GOOD_ARCHIVE_SIZE):
     return {'tag_name': kernel, 'draft': False,
-            'assets': [{'name': f'linux-{kernel}.tar.xz', 'state': 'uploaded', 'size': 100}]}
+            'assets': [{'name': f'linux-{kernel}.tar.xz', 'state': 'uploaded', 'size': size}]}
 
 
 class UnraidTargetsTests(unittest.TestCase):
@@ -135,12 +136,41 @@ class UnraidTargetsTests(unittest.TestCase):
         self.next['changelog'] = ('https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/'
                                   + 'a' * 64 + '/unRAIDServer-7.4.0-rc.2-x86_64.txt')
         self.pages[self.next['changelog']] = (
-            '# Version 7.4.0-rc.2 2026-12-29\n\n## Changes\n\n'
+            '\ufeff# Version 7.4.0-rc.2 2026-12-29\n\n## Changes\n\n'
             'Refer to [Release Notes](https://docs.unraid.net/unraid-os/release-notes/7.4.0/)\n\n'
             '## Linux kernel\n\n* version 6.18.59-Unraid\n')
         result = targets.resolve(self.fetch)
         self.assertEqual(result['next']['release_notes'], self.next['changelog'])
         self.assertEqual(result['next']['kernel_release'], '6.18.59-Unraid')
+
+    def test_release_without_pretty_notes_supports_official_github_docs_markdown(self):
+        url = 'https://releases.unraid.net/dl/changelog/github/unraid/docs/main/docs/unraid-os/release-notes/7.3.4.md'
+        self.stable['changelog_pretty'] = ''
+        self.stable['changelog'] = url
+        self.pages[url] = (
+            '# Version 7.3.4 2026-11-20\n\n'
+            '## Known Issues\n\n* Linux 6.18.60 mentioned here.\n\n'
+            '## Changes\n\n### Linux kernel\n\n'
+            '* Linux kernel: update to 6.18.64-Unraid.\n\n'
+            '## Base distro updates\n\n* zfs: version 2.4.4_6.18.60_Unraid-1_LT\n')
+        result = targets.resolve(self.fetch)
+        self.assertEqual(result['stable']['release_notes'], url)
+        self.assertEqual(result['stable']['kernel_release'], '6.18.64-Unraid')
+
+    def test_pretty_notes_failure_falls_back_to_official_changelog_when_present(self):
+        md_url = 'https://releases.unraid.net/dl/changelog/github/unraid/docs/main/docs/unraid-os/release-notes/7.3.4.md'
+        self.stable['changelog'] = md_url
+        self.pages[md_url] = '# Version 7.3.4 2026-11-20\n\n### Linux kernel\n\n* Linux kernel: update to `6.18.64-Unraid`.\n'
+        def fetch(url):
+            if url == self.stable['changelog_pretty']:
+                raise OSError('docs temporarily unavailable')
+            return self.fetch(url)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = targets.resolve(fetch)
+        self.assertEqual(result['stable']['kernel_release'], '6.18.64-Unraid')
+        self.assertEqual(result['stable']['release_notes'], md_url)
+        self.assertIn('::warning::', stderr.getvalue())
 
     def test_changelog_text_must_match_version_and_have_one_kernel(self):
         url = ('https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/'
@@ -160,22 +190,42 @@ class UnraidTargetsTests(unittest.TestCase):
     def test_incomplete_or_untrusted_changelog_fails_closed(self):
         self.next['changelog_pretty'] = ''
         for url in ('', 'https://example.org/changelog.txt',
-                    'https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/abc/notes.txt'):
+                    'https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/abc/notes.txt',
+                    'https://releases.unraid.net/dl/changelog/github/unraid/docs/main/docs/unraid-os/release-notes/../7.4.0.md'):
             self.next['changelog'] = url
             with self.subTest(url=url), self.assertRaises(ValueError):
                 targets.resolve(self.fetch)
 
     def test_catalog_cannot_direct_fetch_to_an_untrusted_notes_host(self):
         for url in ('http://docs.unraid.net/unraid-os/release-notes/7.3.4/',
+                    'https://docs.unraid.net/unraid-os/release-notes/../7.3.4/',
                     'https://example.org/notes/', 'file:///etc/passwd'):
             self.stable['changelog_pretty'] = url
             with self.assertRaises(ValueError): targets.resolve(self.fetch)
 
-    def test_bad_or_unfinished_ich_release_never_falls_back_to_a_previous_kernel(self):
-        for latest in ({}, archive('../6.18.60-Unraid'), {**archive(),'draft':True},
-                       {**archive(),'assets':[]}, {**archive(),'assets':[{'name':'linux-6.18.60-Unraid.tar.xz','state':'new','size':0}]}):
+    def test_malformed_ich_release_metadata_fails_closed(self):
+        for latest in ({}, archive('../6.18.60-Unraid'), {**archive(), 'draft': 'false'},
+                       {**archive(), 'assets': 'bad'}):
             self.latest = latest
-            with self.subTest(latest=latest), self.assertRaises(ValueError): targets.resolve(self.fetch)
+            with self.subTest(latest=latest), self.assertRaises(ValueError):
+                targets.resolve(self.fetch)
+
+    def test_incomplete_or_tiny_ich_archive_is_skipped_without_falling_back_to_old_kernel(self):
+        incomplete_cases = (
+            {**archive(), 'draft': True},
+            {**archive(), 'assets': []},
+            {**archive(), 'assets': [{'name': 'linux-6.18.60-Unraid.tar.xz', 'state': 'new', 'size': 0}]},
+            archive('6.18.68-Unraid', size=1087 * 1024),
+        )
+        for latest in incomplete_cases:
+            self.latest = latest
+            stderr = io.StringIO()
+            with self.subTest(latest=latest), redirect_stderr(stderr):
+                result = targets.resolve(self.fetch)
+            self.assertIsNone(result['ich777'])
+            self.assertIn('ich777_warning', result)
+            self.assertEqual(result['kernel_releases'], ['6.18.58-Unraid'])
+            self.assertIn('::warning::', stderr.getvalue())
 
     def test_network_error_is_not_treated_as_no_test_release(self):
         def fetch(url):

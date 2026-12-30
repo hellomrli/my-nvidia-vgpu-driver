@@ -92,8 +92,8 @@ def driver_line(branch, directory):
 def resolve_lines(majors, fetch=fetch_json, api=None, path=None):
     if not majors or len(set(majors)) != len(majors) or any(m not in SERIES for m in majors):
         raise ValueError("VGPU_MAJORS must contain distinct supported series: 16 and/or 19")
-    api = api or os.environ.get("ALIST_API", ALIST_API)
-    path = path or os.environ.get("VGPU_PATH", VGPU_PATH)
+    api = api or os.environ.get("ALIST_API") or ALIST_API
+    path = path or os.environ.get("VGPU_PATH") or VGPU_PATH
     def listing(directory):
         return directory_names(fetch(api + "?" + urlencode({"path": directory})))
     branches = listing(path)
@@ -114,19 +114,26 @@ def resolve_lines(majors, fetch=fetch_json, api=None, path=None):
     return lines
 
 
-def read_driver_catalog(cache_file, source, majors, now):
+def read_driver_catalog(cache_file, source, majors, now, *, allow_expired=False, check_source=True):
     if cache_file.stat().st_size > 64 * 1024:
         raise ValueError("Driver catalog cache is too large")
     catalog = json.loads(cache_file.read_text())
     if (not isinstance(catalog, dict) or type(catalog.get("schema")) is not int
-            or catalog["schema"] != 1 or catalog.get("source") != source
-            or not isinstance(catalog.get("lines"), list)):
+            or catalog["schema"] != 1 or not isinstance(catalog.get("lines"), list)):
+        raise ValueError("Invalid driver catalog cache or mismatched mirror source")
+    catalog_source = catalog.get("source")
+    if check_source:
+        if catalog_source != source:
+            raise ValueError("Invalid driver catalog cache or mismatched mirror source")
+    elif (not isinstance(catalog_source, dict)
+          or not isinstance(catalog_source.get("api"), str) or not catalog_source["api"]
+          or not isinstance(catalog_source.get("path"), str) or not catalog_source["path"]):
         raise ValueError("Invalid driver catalog cache or mismatched mirror source")
     checked_at = datetime.fromisoformat(catalog["checked_at"])
     if checked_at.tzinfo is None:
         raise ValueError("Driver catalog timestamp must include a timezone")
     age = now - checked_at
-    if age < -timedelta(minutes=5) or age > CATALOG_MAX_AGE:
+    if age < -timedelta(minutes=5) or (not allow_expired and age > CATALOG_MAX_AGE):
         raise ValueError("Driver catalog cache is expired or dated in the future")
     by_major = {}
     for line in catalog["lines"]:
@@ -139,44 +146,73 @@ def read_driver_catalog(cache_file, source, majors, now):
     return [by_major[major] for major in majors], checked_at.astimezone(timezone.utc).isoformat(timespec="seconds")
 
 
-def resolve_driver_catalog(majors, cache_file=None, now=None):
+def load_fallback_catalog(cache_file, seed_file, source, majors, now, *, status_code, problem):
+    cache_error = None
+    if cache_file is not None:
+        try:
+            lines, checked_at = read_driver_catalog(cache_file, source, majors, now)
+            print(f"::warning::NVIDIA mirror {problem}. Using driver versions verified at "
+                  f"{checked_at}; newer NVIDIA driver versions could not be checked.", file=sys.stderr)
+            return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False,
+                           "status_code": status_code}
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            cache_error = error
+    if seed_file is not None:
+        try:
+            lines, checked_at = read_driver_catalog(
+                seed_file, source, majors, now, allow_expired=True, check_source=False)
+            stale = (now - datetime.fromisoformat(checked_at)) > CATALOG_MAX_AGE
+            stale_note = " (older than 30 days)" if stale else ""
+            print(f"::warning::NVIDIA mirror {problem}. Using repository driver catalog verified at "
+                  f"{checked_at}{stale_note}; newer NVIDIA driver versions could not be checked.",
+                  file=sys.stderr)
+            return lines, {"source": "seed", "checked_at": checked_at, "latest_confirmed": False,
+                           "stale": stale, "status_code": status_code}
+        except (OSError, ValueError, KeyError, TypeError) as seed_error:
+            cache_error = seed_error
+    raise ValueError(f"NVIDIA mirror {problem} and no valid driver catalog "
+                     f"within 30 days is available: {cache_error}")
+
+
+def resolve_driver_catalog(majors, cache_file=None, now=None, seed_file=None, mirror_disabled=False):
     if not majors or len(set(majors)) != len(majors) or any(m not in SERIES for m in majors):
         raise ValueError("VGPU_MAJORS must contain distinct supported series: 16 and/or 19")
     now = now or datetime.now(timezone.utc)
-    source = {"api": os.environ.get("ALIST_API", ALIST_API),
-              "path": os.environ.get("VGPU_PATH", VGPU_PATH)}
+    source = {"api": os.environ.get("ALIST_API") or ALIST_API,
+              "path": os.environ.get("VGPU_PATH") or VGPU_PATH}
     cache_file = Path(cache_file) if cache_file else None
+    seed_file = Path(seed_file) if seed_file else None
+    if mirror_disabled:
+        lines, status = load_fallback_catalog(
+            cache_file, seed_file, source, majors, now,
+            status_code=None, problem="check is disabled")
+        status["mirror_disabled"] = True
+        return lines, status
     try:
         lines = resolve_lines(majors, api=source["api"], path=source["path"])
     except HTTPError as error:
         # Only observed public mirror blocks/outages (403, gateway/Cloudflare
         # origin errors) can use previously verified versions. Invalid catalogs,
         # auth/not-found/500 errors, TLS errors and GitHub errors still fail.
-        if error.code not in FALLBACK_STATUSES or cache_file is None:
+        if error.code not in FALLBACK_STATUSES or (cache_file is None and seed_file is None):
             raise
         try:
-            lines, checked_at = read_driver_catalog(cache_file, source, majors, now)
-        except (OSError, ValueError, KeyError, TypeError) as cache_error:
-            raise ValueError(f"NVIDIA mirror returned HTTP {error.code} and no valid driver catalog "
-                             f"within 30 days is available: {cache_error}") from error
-        print(f"::warning::NVIDIA mirror returned HTTP {error.code}. Using driver versions verified at "
-              f"{checked_at}; newer NVIDIA driver versions could not be checked.", file=sys.stderr)
-        return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False,
-                       "status_code": error.code}
+            return load_fallback_catalog(
+                cache_file, seed_file, source, majors, now,
+                status_code=error.code, problem=f"returned HTTP {error.code}")
+        except ValueError as fallback_error:
+            raise fallback_error from error
     except OSError as error:
         # An unreachable mirror (DNS, connection or timeout) is an outage too,
         # but TLS verification failures must stay visible and fail closed.
-        if "TLS certificate verification failed" in str(error) or cache_file is None:
+        if "TLS certificate verification failed" in str(error) or (cache_file is None and seed_file is None):
             raise
         try:
-            lines, checked_at = read_driver_catalog(cache_file, source, majors, now)
-        except (OSError, ValueError, KeyError, TypeError) as cache_error:
-            raise ValueError(f"NVIDIA mirror unreachable and no valid driver catalog "
-                             f"within 30 days is available: {cache_error}") from error
-        print(f"::warning::NVIDIA mirror unreachable. Using driver versions verified at "
-              f"{checked_at}; newer NVIDIA driver versions could not be checked.", file=sys.stderr)
-        return lines, {"source": "cache", "checked_at": checked_at, "latest_confirmed": False,
-                       "status_code": None}
+            return load_fallback_catalog(
+                cache_file, seed_file, source, majors, now,
+                status_code=None, problem="unreachable")
+        except ValueError as fallback_error:
+            raise fallback_error from error
     checked_at = now.isoformat(timespec="seconds")
     if cache_file is not None:
         cache_file.parent.mkdir(parents=True, exist_ok=True)
@@ -298,7 +334,13 @@ def check_updates(resolved, lines, api):
 
 
 def plan_build(resolved, line, kernel_input, api, force=False, requested="auto"):
-    kernel = resolved["ich777"]["kernel_release"] if kernel_input in ("", "latest") else kernel_input
+    if kernel_input in ("", "latest"):
+        if not resolved.get("ich777"):
+            reason = resolved.get("ich777_warning") or "latest ich777 archive is unavailable"
+            raise ValueError(f"Latest ich777 kernel release is unavailable ({reason}); specify a current Unraid kernel")
+        kernel = resolved["ich777"]["kernel_release"]
+    else:
+        kernel = kernel_input
     if kernel not in resolved["kernel_releases"]:
         raise ValueError(f"{kernel} is not a current stable, public prerelease or latest ich777 kernel")
     version = line["driver_version"]
@@ -367,14 +409,27 @@ def summary(resolved, result=None):
         file.write("### Current NVIDIA kernel targets\n\n")
         for channel in ("stable", "next", "ich777"):
             item = resolved[channel]
-            file.write(f"- {channel}: " + (f"{item.get('version', 'preparation')} / `{item['kernel_release']}`" if item else "no current public prerelease") + "\n")
+            if item:
+                file.write(f"- {channel}: {item.get('version', 'preparation')} / `{item['kernel_release']}`\n")
+            elif channel == "ich777":
+                reason = resolved.get("ich777_warning") or "unavailable"
+                file.write(f"- ich777: skipped ({reason})\n")
+            else:
+                file.write(f"- {channel}: no current public prerelease\n")
         if result:
             catalog = result.get("driver_catalog")
             if catalog and not catalog["latest_confirmed"]:
                 code = catalog.get("status_code")
-                problem = f"returned HTTP {code}" if code else "could not be reached"
+                if catalog.get("mirror_disabled"):
+                    problem = "check is disabled"
+                elif code:
+                    problem = f"returned HTTP {code}"
+                else:
+                    problem = "could not be reached"
+                source_label = "repository driver catalog" if catalog.get("source") == "seed" else "cached driver versions"
+                stale_note = " (catalog is older than 30 days; update `config/vgpu-driver-catalog.json` or set `ALIST_API` for newer driver releases)" if catalog.get("stale") else ""
                 file.write(f"\n> **NVIDIA driver update check incomplete:** the mirror {problem}. "
-                           f"Kernel packages were checked using driver versions verified at {catalog['checked_at']}. "
+                           f"Kernel packages were checked using {source_label} verified at {catalog['checked_at']}{stale_note}. "
                            "Newer NVIDIA driver versions could not be checked.\n\n")
             for item in result.get("decisions", []):
                 file.write(f"- `{item['kernel_release']}` / {item['major']}.x: {item['reason']}\n")
@@ -395,8 +450,12 @@ def main():
         return
     resolved = targets.resolve()
     if args.command == "check":
-        lines, catalog = resolve_driver_catalog(os.environ.get("VGPU_MAJORS", "16 19").split(),
-                                               os.environ.get("VGPU_CATALOG_CACHE"))
+        mirror_disabled = (os.environ.get("VGPU_MIRROR_DISABLED") or "").strip().lower() in ("1", "true", "yes")
+        lines, catalog = resolve_driver_catalog(
+            os.environ.get("VGPU_MAJORS", "16 19").split(),
+            os.environ.get("VGPU_CATALOG_CACHE") or None,
+            seed_file=os.environ.get("VGPU_CATALOG_SEED") or None,
+            mirror_disabled=mirror_disabled)
         result = check_updates(resolved, lines, api)
         result["driver_catalog"] = catalog
         summary(resolved, result)
