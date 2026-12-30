@@ -130,6 +130,41 @@ class UnraidTargetsTests(unittest.TestCase):
         self.assertEqual(result['next']['release_notes'], self.next['changelog_pretty'] + '/')
         self.assertIn(self.next['changelog_pretty'] + '/', self.requests)
 
+    def test_release_without_pretty_notes_uses_official_changelog_text(self):
+        self.next['changelog_pretty'] = ''
+        self.next['changelog'] = ('https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/'
+                                  + 'a' * 64 + '/unRAIDServer-7.4.0-rc.2-x86_64.txt')
+        self.pages[self.next['changelog']] = (
+            '# Version 7.4.0-rc.2 2026-12-29\n\n## Changes\n\n'
+            'Refer to [Release Notes](https://docs.unraid.net/unraid-os/release-notes/7.4.0/)\n\n'
+            '## Linux kernel\n\n* version 6.18.59-Unraid\n')
+        result = targets.resolve(self.fetch)
+        self.assertEqual(result['next']['release_notes'], self.next['changelog'])
+        self.assertEqual(result['next']['kernel_release'], '6.18.59-Unraid')
+
+    def test_changelog_text_must_match_version_and_have_one_kernel(self):
+        url = ('https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/'
+               + 'a' * 64 + '/unRAIDServer-7.4.0-rc.2-x86_64.txt')
+        self.next['changelog_pretty'] = ''
+        self.next['changelog'] = url
+        for body in (
+            '# Version 7.4.0-rc.3 2026-12-29\n\n## Linux kernel\n\n* version 6.18.59-Unraid\n',
+            '# Version 7.4.0-rc.2 2026-12-29\n\n## Linux kernel\n\nNo version listed\n',
+            '# Version 7.4.0-rc.2 2026-12-29\n\n## Linux kernel\n\n* version 6.18.59\n'
+            '* version 6.18.60\n',
+        ):
+            self.pages[url] = body
+            with self.subTest(body=body), self.assertRaises(ValueError):
+                targets.resolve(self.fetch)
+
+    def test_incomplete_or_untrusted_changelog_fails_closed(self):
+        self.next['changelog_pretty'] = ''
+        for url in ('', 'https://example.org/changelog.txt',
+                    'https://releases.unraid.net/dl/changelog/next/7.4.0-rc.2/abc/notes.txt'):
+            self.next['changelog'] = url
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                targets.resolve(self.fetch)
+
     def test_catalog_cannot_direct_fetch_to_an_untrusted_notes_host(self):
         for url in ('http://docs.unraid.net/unraid-os/release-notes/7.3.4/',
                     'https://example.org/notes/', 'file:///etc/passwd'):
